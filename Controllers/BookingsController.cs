@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Data;
 using BusTicketBooking.Data;
 using BusTicketBooking.DTOs.Booking;
 using BusTicketBooking.Models;
@@ -54,34 +55,50 @@ public class BookingsController : ControllerBase
     {
         var userId = GetUserId();
 
+        await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+
         var trip = await _db.Trips
             .Include(t => t.Bus).ThenInclude(b => b.Seats)
-            .Include(t => t.Bookings).ThenInclude(b => b.Details)
             .FirstOrDefaultAsync(t => t.Id == dto.TripId);
 
         if (trip is null || trip.Status != TripStatus.Scheduled)
             return BadRequest(new { message = "Trip not available." });
 
-        // Get already booked seat IDs
-        var bookedSeatIds = trip.Bookings
-            .Where(b => b.Status != BookingStatus.Cancelled)
-            .SelectMany(b => b.Details)
-            .Select(d => d.SeatId)
-            .ToHashSet();
-
-        // Validate all requested seats
         var requestedSeatIds = dto.Passengers.Select(p => p.SeatId).ToList();
+
+        if (!requestedSeatIds.Any())
+            return BadRequest(new { message = "At least one seat must be selected." });
 
         if (requestedSeatIds.Distinct().Count() != requestedSeatIds.Count)
             return BadRequest(new { message = "Duplicate seat selection." });
 
         foreach (var seatId in requestedSeatIds)
         {
-            var seat = trip.Bus.Seats.FirstOrDefault(s => s.Id == seatId);
-            if (seat is null)
+            if (!trip.Bus.Seats.Any(s => s.Id == seatId))
                 return BadRequest(new { message = $"Seat {seatId} does not belong to this bus." });
-            if (bookedSeatIds.Contains(seatId))
-                return Conflict(new { message = $"Seat {seat.SeatNumber} is already booked." });
+        }
+
+        // Re-check seat conflicts from database inside a serializable transaction.
+        var conflictedSeatIds = await _db.BookingDetails
+            .Where(d => requestedSeatIds.Contains(d.SeatId))
+            .Where(d => d.Booking.TripId == dto.TripId)
+            .Where(d => d.Booking.Status != BookingStatus.Cancelled)
+            .Select(d => d.SeatId)
+            .Distinct()
+            .ToListAsync();
+
+        if (conflictedSeatIds.Any())
+        {
+            var conflictedSeatNumbers = trip.Bus.Seats
+                .Where(s => conflictedSeatIds.Contains(s.Id))
+                .Select(s => s.SeatNumber)
+                .OrderBy(s => s)
+                .ToList();
+
+            return Conflict(new
+            {
+                message = $"Seat already booked: {string.Join(", ", conflictedSeatNumbers)}"
+            });
         }
 
         var bookingCode = $"BUS-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString()[..6].ToUpper()}";
@@ -106,6 +123,7 @@ public class BookingsController : ControllerBase
 
         _db.Bookings.Add(booking);
         await _db.SaveChangesAsync();
+        await tx.CommitAsync();
 
         return CreatedAtAction(nameof(GetMyBookingById), new { id = booking.Id },
             new { message = "Booking confirmed.", bookingId = booking.Id, bookingCode });

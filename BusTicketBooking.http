@@ -1,0 +1,6 @@
+@BusTicketBooking_HostAddress = http://localhost:5174
+
+GET {{BusTicketBooking_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
